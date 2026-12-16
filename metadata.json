@@ -1,0 +1,6 @@
+{
+  "name": "CipherVault",
+  "description": "Private AES-256-GCM encrypted personal document vault for securely storing, organizing, previewing, and managing sensitive files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

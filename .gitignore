@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+data/
+vault_storage/
+*.db
+*.sqlite
+backend_flask/venv/
+backend_flask/__pycache__/
+backend_flask/instance/
