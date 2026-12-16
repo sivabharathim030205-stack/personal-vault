@@ -7,7 +7,6 @@ import cors, { type CorsOptions } from 'cors';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 import {
   decryptDocumentBuffer,
   decryptOcrPayload,
@@ -103,7 +102,7 @@ function buildAllowedOrigins(): Set<string> {
   const origins = new Set<string>(['https://personal-vault-five.vercel.app']);
   const extra = (process.env.CORS_ORIGINS ?? '')
     .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
+    .map((s) => s.trim().replace(/^['"]+|['"]+$/g, '').replace(/\/+$/, ''))
     .filter(Boolean);
   for (const origin of extra) {
     origins.add(origin);
@@ -355,7 +354,7 @@ async function startServer() {
   };
 
   app.use('/api', cors(corsOptions));
-  app.options('/api/*', cors(corsOptions));
+  app.options('*', cors(corsOptions));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1303,8 +1302,9 @@ async function startServer() {
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

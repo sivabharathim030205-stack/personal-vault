@@ -6,6 +6,8 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const hmrEnabled = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
+
   return {
     plugins: [
       react(),
@@ -52,6 +54,9 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/ocr/**'],
           maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
@@ -88,10 +93,30 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: hmrEnabled,
           type: 'module',
         },
       }),
+      {
+        name: 'disable-hmr-client-ws',
+        apply: 'serve',
+        transform(code, id) {
+          if (!hmrEnabled && id.includes('vite/dist/client/client.mjs')) {
+            return {
+              code: code
+                .replace(
+                  'transport.connect(createHMRHandler(handleMessage));',
+                  '/* HMR WebSocket disabled */'
+                )
+                .replace(
+                  'else throw new SendBeforeConnectError("send was called before connect");',
+                  'else return;'
+                ),
+              map: null,
+            };
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -121,7 +146,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: hmrEnabled,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

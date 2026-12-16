@@ -10,15 +10,54 @@ import type {
   User,
 } from '../types';
 
-const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+const DEFAULT_VERCEL_BACKEND_URL = 'https://personal-vault-1-y1k9.onrender.com';
+
+function normalizeApiBaseUrl(raw: string | undefined): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+
+  if (!cleaned) {
+    return '';
+  }
+
+  try {
+    const parsed = new URL(cleaned);
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function resolveApiBaseUrl(): string {
+  const envUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
+  if (envUrl) {
+    return envUrl;
+  }
+
+  if (
+    import.meta.env.PROD &&
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'personal-vault-five.vercel.app' ||
+      window.location.hostname.endsWith('.vercel.app'))
+  ) {
+    return DEFAULT_VERCEL_BACKEND_URL;
+  }
+
+  return '';
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 export function getApiBaseUrl(): string {
-  return RAW_API_BASE_URL;
+  return API_BASE_URL;
 }
 
 export function buildApiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  return RAW_API_BASE_URL ? `${RAW_API_BASE_URL}${normalized}` : normalized;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
 }
 
 let memoryAuthToken: string | null = null;
@@ -52,14 +91,14 @@ async function parseErrorMessage(res: Response): Promise<string> {
     }
   }
 
-  if (res.status === 404 && !RAW_API_BASE_URL && import.meta.env.PROD) {
+  if (res.status === 404 && !API_BASE_URL && import.meta.env.PROD) {
     return 'API endpoint returned 404. Set VITE_API_BASE_URL in Vercel environment variables to your deployed backend URL and redeploy.';
   }
 
   return `Request failed (${res.status} ${res.statusText || 'Error'})`.trim();
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function performFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const isFormData = init.body instanceof FormData;
   const headers = buildHeaders(init.headers, isFormData);
 
@@ -72,7 +111,7 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     });
   } catch {
     throw new Error(
-      RAW_API_BASE_URL
+      API_BASE_URL
         ? 'Unable to reach the CipherVault API server. Verify the backend service is running and CORS allows this domain.'
         : 'Network error while connecting to the API server.'
     );
@@ -81,6 +120,12 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
+
+  return res;
+}
+
+async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await performFetch(path, init);
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
@@ -239,17 +284,9 @@ export async function deleteDocument(id: string): Promise<void> {
 }
 
 export async function fetchDocumentBlob(id: string, download = false): Promise<Blob> {
-  const headers = buildHeaders(undefined, true);
-  const url = buildApiUrl(
+  const res = await performFetch(
     `/api/documents/${encodeURIComponent(id)}/content${download ? '?download=1' : ''}`
   );
-  const res = await fetch(url, {
-    headers,
-    credentials: 'include',
-  });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
-  }
   return await res.blob();
 }
 
