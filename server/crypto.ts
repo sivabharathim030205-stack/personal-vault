@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { STORAGE_ROOT } from './db.ts';
+import { DATA_DIR, STORAGE_ROOT } from './db.ts';
 
-const MASTER_KEY_FILE = path.resolve(process.cwd(), 'data', '.master.key');
+const MASTER_KEY_FILE = path.resolve(DATA_DIR, '.master.key');
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 function loadMasterKey(): Buffer {
@@ -19,6 +19,11 @@ function loadMasterKey(): Buffer {
     }
   }
 
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      'WARNING: VAULT_MASTER_KEY is not configured. Set VAULT_MASTER_KEY in environment variables for persistent key stability across deployments.'
+    );
+  }
   const generated = crypto.randomBytes(32);
   fs.writeFileSync(MASTER_KEY_FILE, generated.toString('hex'), { mode: 0o600 });
   return generated;
@@ -95,7 +100,12 @@ export function sha256Hex(buffer: Buffer): string {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
-export function resolveSafeStoragePath(userId: string, docId: string): { relativePath: string; absolutePath: string } {
+export function resolveSafeStoragePath(
+  userId: string,
+  docId: string,
+  options: { ensureLocalDir?: boolean } = {}
+): { relativePath: string; absolutePath: string } {
+  const { ensureLocalDir = true } = options;
   if (!SAFE_ID_REGEX.test(userId) || !SAFE_ID_REGEX.test(docId)) {
     throw new Error('Invalid storage identifier.');
   }
@@ -103,7 +113,7 @@ export function resolveSafeStoragePath(userId: string, docId: string): { relativ
   if (!userDir.startsWith(STORAGE_ROOT + path.sep)) {
     throw new Error('Storage path escapes vault boundary.');
   }
-  if (!fs.existsSync(userDir)) {
+  if (ensureLocalDir && !fs.existsSync(userDir)) {
     fs.mkdirSync(userDir, { recursive: true, mode: 0o700 });
   }
   const absolutePath = path.resolve(userDir, `${docId}.enc`);

@@ -10,39 +10,83 @@ import type {
   User,
 } from '../types';
 
+const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+export function getApiBaseUrl(): string {
+  return RAW_API_BASE_URL;
+}
+
+export function buildApiUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return RAW_API_BASE_URL ? `${RAW_API_BASE_URL}${normalized}` : normalized;
+}
+
 let memoryAuthToken: string | null = null;
 
 export function setMemoryToken(token: string | null): void {
   memoryAuthToken = token;
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
+function buildHeaders(initHeaders?: HeadersInit, isFormData = false): Headers {
+  const headers = new Headers(initHeaders);
   headers.set('X-Requested-With', 'CipherVault');
   if (memoryAuthToken) {
     headers.set('Authorization', `Bearer ${memoryAuthToken}`);
   }
-  if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (!isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  return headers;
+}
 
-  const res = await fetch(path, {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
-
-  if (!res.ok) {
-    let errMsg = `Request failed (${res.status})`;
+async function parseErrorMessage(res: Response): Promise<string> {
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
     try {
       const payload = await res.json();
-      if (payload && typeof payload.error === 'string') {
-        errMsg = payload.error;
+      if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+        return payload.error;
       }
     } catch {
-      // ignore non-JSON error body
+      // fall through
     }
-    throw new Error(errMsg);
+  }
+
+  if (res.status === 404 && !RAW_API_BASE_URL && import.meta.env.PROD) {
+    return 'API endpoint returned 404. Set VITE_API_BASE_URL in Vercel environment variables to your deployed backend URL and redeploy.';
+  }
+
+  return `Request failed (${res.status} ${res.statusText || 'Error'})`.trim();
+}
+
+async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const isFormData = init.body instanceof FormData;
+  const headers = buildHeaders(init.headers, isFormData);
+
+  let res: Response;
+  try {
+    res = await fetch(buildApiUrl(path), {
+      ...init,
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    throw new Error(
+      RAW_API_BASE_URL
+        ? 'Unable to reach the CipherVault API server. Verify the backend service is running and CORS allows this domain.'
+        : 'Network error while connecting to the API server.'
+    );
+  }
+
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Received an unexpected non-JSON response from the server. Check that VITE_API_BASE_URL points to your Express backend.'
+    );
   }
 
   return (await res.json()) as T;
@@ -195,27 +239,16 @@ export async function deleteDocument(id: string): Promise<void> {
 }
 
 export async function fetchDocumentBlob(id: string, download = false): Promise<Blob> {
-  const headers = new Headers();
-  headers.set('X-Requested-With', 'CipherVault');
-  if (memoryAuthToken) {
-    headers.set('Authorization', `Bearer ${memoryAuthToken}`);
-  }
-  const url = `/api/documents/${encodeURIComponent(id)}/content${download ? '?download=1' : ''}`;
+  const headers = buildHeaders(undefined, true);
+  const url = buildApiUrl(
+    `/api/documents/${encodeURIComponent(id)}/content${download ? '?download=1' : ''}`
+  );
   const res = await fetch(url, {
     headers,
     credentials: 'include',
   });
   if (!res.ok) {
-    let errMsg = `Unable to load document (${res.status})`;
-    try {
-      const payload = await res.json();
-      if (payload && typeof payload.error === 'string') {
-        errMsg = payload.error;
-      }
-    } catch {
-      // ignore
-    }
-    throw new Error(errMsg);
+    throw new Error(await parseErrorMessage(res));
   }
   return await res.blob();
 }

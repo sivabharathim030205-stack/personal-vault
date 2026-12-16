@@ -1,98 +1,110 @@
 # CipherVault — Personal Document Vault
 
-CipherVault is a full-stack, installable Progressive Web App (PWA) for securely storing, organizing, previewing, extracting text via OCR, and managing personal documents with **AES-256-GCM encryption at rest**, **per-user HKDF key derivation**, **SHA-256 integrity verification**, and **isolated user accounts**.
-
-> **Note on Workspace Runtime:** No pre-existing Flask files were present in the initial workspace. To run seamlessly in AI Studio Build on port `3000`, the live application uses the Express + SQLite + AES-256-GCM backend (`server.ts`) paired with the Vite React frontend and local WebAssembly Tesseract OCR. An equivalent Python Flask backend (`backend_flask/app.py` and `backend_flask/requirements.txt`) using `cryptography` (AES-256-GCM), `argon2-cffi` (Argon2id), `PyMuPDF`, `pytesseract`, and `python-docx` is included for standalone Python deployments.
+CipherVault is a full-stack, installable Progressive Web App (PWA) for securely storing, organizing, previewing, extracting text via local OCR, and managing personal documents with **AES-256-GCM encryption at rest**, **per-user HKDF key derivation**, **SHA-256 integrity verification**, and **isolated user accounts**.
 
 ---
 
-## Core Features
+## Architecture Overview
 
-- **Authentication & Isolation**: Email/password registration and login, server-side password hashing (`bcryptjs` in Express, `argon2-cffi` in Flask), session revocation on logout and password change, and strict user ownership checks on every document, folder, and OCR endpoint.
-- **AES-256-GCM Encrypted Storage**: Uploaded files and extracted OCR records are encrypted using per-user HKDF subkeys and authenticated encryption (`AES-256-GCM`) before writing to disk or SQLite.
-- **In-App Document Preview**:
-  - **PDF**: Embedded `pdfjs-dist` canvas renderer with Next/Previous page navigation, Zoom In/Out, Fit to Screen, and Full-Screen viewing.
-  - **Images (`JPG`, `JPEG`, `PNG`, `WEBP`, `GIF`)**: High-resolution viewer with Zoom In/Out, Rotate Left/Right (`90°`), Reset, and Full-Screen viewing.
-  - **DOCX**: Safe in-app rendering using `mammoth` + `DOMPurify` sanitization.
-  - **Text / CSV / Markdown**: Monospace inline viewer.
-- **Private Local OCR & Smart Extraction**:
-  - Runs **Tesseract OCR (`tesseract.js` WebAssembly + local English traineddata)** locally inside the application without sending sensitive documents to third-party OCR APIs.
-  - Supports digital PDFs, scanned PDFs (automatically rasterizes PDF pages before OCR), images, and DOCX files.
-  - Smart parser detects and validates **Aadhaar numbers** (12-digit Verhoeff checksum + UIDAI context validation), **PAN numbers** (`ABCDE1234F` format), **Names**, **Father's Names**, **Dates of Birth**, **Roll/Registration/Certificate Numbers**, and **Dates**.
-  - **One-Click Copy**: Individual `Copy` buttons next to every detected field, `Copy All Text`, inline field editing, editable OCR text with `Save & Re-parse`, `Re-run OCR`, `Scan Pages (OCR)` for scanned PDFs, and `Delete OCR Data`.
-- **Dashboard, Folders & PWA**: Overview KPI metrics, storage quota meter, drag-and-drop multi-file upload, custom folders & categories, live filename search, Light/Dark themes, and installable PWA support.
+- **Frontend (Vercel)**: React + TypeScript + Vite SPA (`src/`) with `VITE_API_BASE_URL` pointing to the deployed Express API, SPA routing rules in `vercel.json`, and local WebAssembly Tesseract OCR (`tesseract.js`) + `pdfjs-dist` + `mammoth`.
+- **Backend (Render / Node 22)**: Express + TypeScript (`server.ts`) with strict CORS allowlisting (`https://personal-vault-five.vercel.app`), `bcryptjs` password hashing, session token verification (`Bearer` + `HttpOnly; Secure; SameSite=None; Partitioned` cookies), and AES-256-GCM encryption.
+- **Database**:
+  - **Production**: PostgreSQL (`DATABASE_URL`) with automatic schema creation on startup.
+  - **Local / Preview**: SQLite (`data/vault.db`) automatically when `DATABASE_URL` is unset.
+- **Encrypted File Storage**:
+  - **Production**: Private S3-compatible object storage (`S3_BUCKET`, works with Cloudflare R2, AWS S3, Backblaze B2, Supabase Storage S3) storing AES-256-GCM `.enc` payloads.
+  - **Local / Preview**: Confined `vault_storage/` directory when `S3_BUCKET` is unset.
+- **Python Flask Companion**: Optional Flask backend in `backend_flask/app.py` and `backend_flask/requirements.txt`.
 
 ---
 
-## Database & Migration
+## Why the Vercel Sign-In 404 Happened & How It Is Fixed
 
-The SQLite schema (`data/vault.db`) automatically creates and migrates tables on startup, including the encrypted OCR storage table:
+Vercel serves the static React build (`dist/`), which has no Express backend at `/api/*`, causing `POST /api/auth/login` and `POST /api/auth/register` to return `404 Not Found` when sent to relative `/api/...` paths.
 
-- `users`, `sessions`, `folders`, `documents`
-- `document_ocr` (`document_id`, `user_id`, `encrypted_payload` BLOB, `engine`, `page_count`, `detected_type`, `field_count`, `created_at`, `updated_at`)
-
-If upgrading an existing `data/vault.db`, restarting `server.ts` or `backend_flask/app.py` automatically runs `CREATE TABLE IF NOT EXISTS document_ocr (...)` without altering existing user accounts or documents.
-
----
-
-## Running & Testing Locally
-
-### Option A: Full-Stack Node.js + React (Live Default)
-
-1. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-2. **Configure environment variables**
-   Copy `.env.example` to `.env` and set a strong secret for `VAULT_MASTER_KEY` (at least 32 characters):
-   ```bash
-   cp .env.example .env
-   ```
-
-3. **Start the development server**
-   ```bash
-   npm run dev
-   ```
-   Open `http://localhost:3000` in your browser.
-
-4. **Production build & start**
-   ```bash
-   npm run build
-   NODE_ENV=production npm start
-   ```
+This repository fixes it by:
+1. Routing frontend API requests through `VITE_API_BASE_URL` in `src/api/client.ts`.
+2. Configuring `vercel.json` so React SPA routes rewrite to `/index.html` without rewriting `/api/*` or static assets.
+3. Adding strict origin-allowlisted CORS (`CORS_ORIGINS=https://personal-vault-five.vercel.app`) and API-only mode (`SERVE_FRONTEND=false`) to `server.ts`.
+4. Adding PostgreSQL (`DATABASE_URL`) and private S3-compatible object storage (`server/storage.ts`) + `render.yaml` for persistent production deployment on Render.
 
 ---
 
-### Option B: Python Flask Backend
+## Production Deployment Guide
 
-1. **Install Tesseract OCR binary (for server-side Flask OCR)**
-   - Ubuntu/Debian: `sudo apt-get install tesseract-ocr`
-   - macOS: `brew install tesseract`
+### Step 1: Push Updated Source Code to GitHub
+```bash
+git add .
+git commit -m "Configure production Express backend, PostgreSQL, S3 storage, CORS, and Vercel routing"
+git push origin main
+```
 
-2. **Create and activate a Python virtual environment**
+### Step 2: Deploy the Express Backend & PostgreSQL on Render
+1. Log in to **Render** (`https://dashboard.render.com`) and click **New + -> Blueprint**.
+2. Connect your GitHub repository containing `render.yaml`.
+3. Render automatically provisions:
+   - **`ciphervault-db`** (PostgreSQL database, linked via `DATABASE_URL`).
+   - **`ciphervault-api`** (Node 22 Express service running `node server.ts`).
+4. In the `ciphervault-api` **Environment** tab, configure your **Private Object Storage** variables (e.g., Cloudflare R2 or AWS S3):
+   - `S3_BUCKET` = your private bucket name
+   - `S3_REGION` = `auto` (for R2) or your AWS region (e.g. `us-east-1`)
+   - `S3_ENDPOINT` = your R2/B2 S3 endpoint URL (omit for standard AWS S3)
+   - `S3_ACCESS_KEY_ID` = your storage access key ID
+   - `S3_SECRET_ACCESS_KEY` = your storage secret access key
+   - Verify `VAULT_MASTER_KEY` is set (generated automatically by `render.yaml`, or set a strong 32+ char secret) and `CORS_ORIGINS` is `https://personal-vault-five.vercel.app`.
+5. Wait for the Render deploy to become **Live** and copy your Render URL (e.g. `https://ciphervault-api.onrender.com`).
+6. Confirm health check returns `200 OK`:
    ```bash
-   cd backend_flask
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
+   curl https://ciphervault-api.onrender.com/api/health
    ```
+   Expected JSON: `{"status":"ok","database":"postgresql","storage":"s3"}`.
 
-3. **Set the encryption master key and start Flask**
-   ```bash
-   export VAULT_MASTER_KEY="replace-with-a-long-random-secret-key"
-   export PORT=5000
-   python app.py
-   ```
+### Step 3: Configure Environment Variables & Redeploy on Vercel
+1. Open your **Vercel Dashboard** -> Select your `personal-vault` project -> **Settings -> Environment Variables**.
+2. Add:
+   - **Name**: `VITE_API_BASE_URL`
+   - **Value**: `https://ciphervault-api.onrender.com` *(your exact Render backend URL, with NO trailing slash)*
+   - **Environments**: Production (and Preview if desired)
+3. Go to **Deployments** -> click the **`...`** menu on the latest deployment -> **Redeploy** (ensures Vite bakes `VITE_API_BASE_URL` into the bundle).
 
 ---
 
-## Testing Checklist
+## Migrating Existing Local SQLite Data to PostgreSQL
 
-1. **PDF Preview & Controls**: Open a multi-page PDF and verify Next/Previous page, Zoom In/Out, Fit Screen, and Full Screen.
-2. **Image Preview Controls**: Open a JPG/PNG and verify Zoom In/Out, Rotate Left/Right, Reset, and Full Screen.
-3. **DOCX Preview**: Upload a `.docx` file and click Preview to verify formatted in-app rendering and extracted text.
-4. **Aadhaar & PAN Smart Extraction + Copy**: Upload a sample Aadhaar or PAN image/PDF, wait for automatic OCR, verify detected fields and validation notes, edit a typo if needed, and click individual `Copy` buttons and `Copy All Text`.
-5. **Scanned PDF OCR**: Click `Scan Pages (OCR)` on a scanned PDF to convert pages to canvas images and extract text via local Tesseract OCR.
-6. **OCR Persistence & Deletion**: Close and reopen Preview to confirm encrypted OCR loads instantly from SQLite, then test `Delete OCR Data`.
-7. **Access Isolation**: Register a second account and verify it receives `404` when attempting to access another user's `/api/documents/:id/content` or `/api/documents/:id/ocr`.
+If you have existing users, folders, documents, or OCR records in a local `data/vault.db` and `vault_storage/`:
+
+1. Set `DATABASE_URL` (and `S3_*` variables if syncing encrypted `.enc` files to S3/R2) in your local `.env`.
+2. Ensure `VAULT_MASTER_KEY` matches the key used when those files were originally encrypted.
+3. Run:
+   ```bash
+   npm run migrate:pg
+   ```
+   The script (`scripts/migrate-sqlite-to-pg.ts`) idempotently copies all `users`, `folders`, `documents`, and encrypted `document_ocr` records into PostgreSQL (`ON CONFLICT DO NOTHING`) and uploads local `.enc` blobs to your private S3 bucket when `S3_BUCKET` is configured.
+
+---
+
+## Local Development
+
+```bash
+npm install
+cp .env.example .env
+# Set a strong VAULT_MASTER_KEY in .env (leave VITE_API_BASE_URL empty for local same-origin dev)
+npm run dev
+```
+Open `http://localhost:3000`.
+
+---
+
+## End-to-End Production Verification Checklist
+
+1. Open `https://personal-vault-five.vercel.app/`.
+2. Create a new account (**Create Account** tab -> enter Full Name, Email, Password) — verify `POST /api/auth/register` returns `201`.
+3. Sign out (**Sign Out** in sidebar).
+4. Sign in with the created account — verify `POST /api/auth/login` returns `200` (not `404`).
+5. Refresh the browser page on the dashboard (if third-party cookies are enabled in browser, session persists; otherwise sign in again).
+6. Upload a PDF, JPG/PNG, or DOCX file — verify `POST /api/documents/upload` returns `201`.
+7. Click **Preview** — verify in-app PDF/Image/DOCX rendering works without downloading.
+8. Verify automatic **OCR** extracts readable text and detects Aadhaar/PAN/Name/DOB fields.
+9. Click individual **Copy** buttons and **Copy All Text** — confirm clipboard paste matches extracted text.
+10. Click **Download** to verify decrypted download, and **Delete** to confirm permanent deletion.
+11. Sign out and sign back in to confirm remaining documents and encrypted OCR records persist in PostgreSQL + S3.

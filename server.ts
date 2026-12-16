@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import cookieParser from 'cookie-parser';
+import cors, { type CorsOptions } from 'cors';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
@@ -13,11 +14,15 @@ import {
   encryptDocumentBuffer,
   encryptOcrPayload,
   hashSessionToken,
-  resolveExistingStoragePath,
-  resolveSafeStoragePath,
   sha256Hex,
 } from './server/crypto.ts';
-import { db, DEFAULT_FOLDERS } from './server/db.ts';
+import { dbAll, dbGet, dbRun, DEFAULT_FOLDERS, initDatabase, isPostgres } from './server/db.ts';
+import {
+  deleteEncryptedDocument,
+  getEncryptedDocument,
+  putEncryptedDocument,
+  storageDriver,
+} from './server/storage.ts';
 import { extractSmartInformation, type ExtractedField } from './shared/ocrParser.ts';
 
 dotenv.config();
@@ -41,7 +46,7 @@ interface UserRow {
   email: string;
   full_name: string;
   password_hash: string;
-  storage_quota_bytes: number;
+  storage_quota_bytes: number | string;
   theme_preference: string;
   created_at: string;
 }
@@ -55,7 +60,7 @@ interface DocumentRow {
   original_name: string;
   mime_type: string;
   extension: string;
-  size_bytes: number;
+  size_bytes: number | string;
   sha256: string;
   storage_path: string;
   created_at: string;
@@ -94,6 +99,34 @@ const VALID_CATEGORIES = new Set([
 
 const VALID_FOLDER_COLORS = new Set(['indigo', 'blue', 'violet', 'slate', 'emerald', 'amber']);
 
+function buildAllowedOrigins(): Set<string> {
+  const origins = new Set<string>(['https://personal-vault-five.vercel.app']);
+  const extra = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  for (const origin of extra) {
+    origins.add(origin);
+  }
+  const appUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
+  if (appUrl && /^https?:\/\//i.test(appUrl)) {
+    try {
+      origins.add(new URL(appUrl).origin);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    origins.add('http://localhost:3000');
+    origins.add('http://127.0.0.1:3000');
+    origins.add('http://localhost:5173');
+    origins.add('http://127.0.0.1:5173');
+  }
+  return origins;
+}
+
+const ALLOWED_ORIGINS = buildAllowedOrigins();
+
 function isHttpsRequest(req: Request): boolean {
   const proto = req.headers['x-forwarded-proto'];
   if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') {
@@ -125,15 +158,16 @@ function clearSessionCookie(req: Request, res: Response): void {
   });
 }
 
-function createSession(userId: string): { rawToken: string; tokenHash: string } {
+async function createSession(userId: string): Promise<{ rawToken: string; tokenHash: string }> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
 
-  db.prepare(
-    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
-  ).run(tokenHash, userId, expiresAt.toISOString(), now.toISOString());
+  await dbRun(
+    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+    [tokenHash, userId, expiresAt.toISOString(), now.toISOString()]
+  );
 
   return { rawToken, tokenHash };
 }
@@ -156,61 +190,67 @@ function verifyMutationOrigin(req: Request): boolean {
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return true;
   }
-  if (req.headers['x-requested-with'] === 'CipherVault') {
-    return true;
-  }
-  const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
-  if (origin && host) {
-    try {
-      const originHost = new URL(origin).host;
-      return originHost === host;
-    } catch {
-      return false;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+  if (origin) {
+    if (ALLOWED_ORIGINS.has(origin)) {
+      return true;
     }
+    const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+    if (host) {
+      try {
+        return new URL(origin).host === host;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
-  return false;
+  return req.headers['x-requested-with'] === 'CipherVault';
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const { token, viaCookie } = extractBearerOrCookieToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { token, viaCookie } = extractBearerOrCookieToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
 
-  if (viaCookie && !verifyMutationOrigin(req)) {
-    res.status(403).json({ error: 'Cross-origin request rejected.' });
-    return;
-  }
+    if (viaCookie && !verifyMutationOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
 
-  const tokenHash = hashSessionToken(token);
-  const nowIso = new Date().toISOString();
+    const tokenHash = hashSessionToken(token);
+    const nowIso = new Date().toISOString();
 
-  const row = db
-    .prepare(
+    const row = await dbGet<Omit<UserRow, 'password_hash'>>(
       `SELECT u.id, u.email, u.full_name, u.storage_quota_bytes, u.theme_preference, u.created_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`
-    )
-    .get(tokenHash, nowIso) as Omit<UserRow, 'password_hash'> | undefined;
+       WHERE s.token_hash = ? AND s.expires_at > ?`,
+      [tokenHash, nowIso]
+    );
 
-  if (!row) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
+    if (!row) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+
+    req.user = {
+      id: row.id,
+      email: row.email,
+      fullName: row.full_name,
+      storageQuotaBytes: Number(row.storage_quota_bytes),
+      themePreference: row.theme_preference === 'light' ? 'light' : 'dark',
+      createdAt: row.created_at,
+    };
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    console.error('Auth middleware error:', err);
+    res.status(500).json({ error: 'Authentication verification failed.' });
   }
-
-  req.user = {
-    id: row.id,
-    email: row.email,
-    fullName: row.full_name,
-    storageQuotaBytes: row.storage_quota_bytes,
-    themePreference: row.theme_preference === 'light' ? 'light' : 'dark',
-    createdAt: row.created_at,
-  };
-  req.sessionTokenHash = tokenHash;
-  next();
 }
 
 function validateFileSignature(ext: string, buffer: Buffer): boolean {
@@ -242,7 +282,6 @@ function validateFileSignature(ext: string, buffer: Buffer): boolean {
     case 'docx':
     case 'xlsx':
     case 'pptx':
-      // OOXML formats are ZIP archives (PK\x03\x04)
       return buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
     case 'doc':
     case 'xls':
@@ -250,7 +289,6 @@ function validateFileSignature(ext: string, buffer: Buffer): boolean {
     case 'txt':
     case 'md':
     case 'csv':
-      // Reject null bytes inside plain-text formats
       return !buffer.subarray(0, Math.min(buffer.length, 4096)).includes(0x00);
     default:
       return false;
@@ -276,7 +314,7 @@ function serializeDocument(row: DocumentRow) {
     mimeType: row.mime_type,
     extension: row.extension,
     fileGroup: getFileTypeGroup(row.extension),
-    sizeBytes: row.size_bytes,
+    sizeBytes: Number(row.size_bytes),
     sha256: row.sha256,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -292,8 +330,32 @@ const upload = multer({
 });
 
 async function startServer() {
+  await initDatabase();
+
   const app = express();
   app.set('trust proxy', 1);
+
+  const corsOptions: CorsOptions = {
+    origin(origin, callback) {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const cleanOrigin = origin.replace(/\/+$/, '');
+      if (ALLOWED_ORIGINS.has(cleanOrigin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error(`Origin ${cleanOrigin} is not permitted by CORS.`));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    credentials: true,
+    maxAge: 86400,
+  };
+
+  app.use('/api', cors(corsOptions));
+  app.options('/api/*', cors(corsOptions));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -301,12 +363,16 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
 
   // Healthcheck
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok' });
+    res.json({
+      status: 'ok',
+      database: isPostgres ? 'postgresql' : 'sqlite',
+      storage: storageDriver,
+    });
   });
 
   // --- Auth Endpoints ---
@@ -329,7 +395,7 @@ async function startServer() {
         return;
       }
 
-      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      const existing = await dbGet<{ id: string }>('SELECT id FROM users WHERE email = ?', [email]);
       if (existing) {
         res.status(409).json({ error: 'An account with this email already exists.' });
         return;
@@ -339,19 +405,20 @@ async function startServer() {
       const passwordHash = await bcrypt.hash(password, 12);
       const nowIso = new Date().toISOString();
 
-      db.prepare(
+      await dbRun(
         `INSERT INTO users (id, email, full_name, password_hash, storage_quota_bytes, theme_preference, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(userId, email, fullName, passwordHash, 524288000, 'dark', nowIso, nowIso);
-
-      const insertFolder = db.prepare(
-        'INSERT INTO folders (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)'
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [userId, email, fullName, passwordHash, 524288000, 'dark', nowIso, nowIso]
       );
+
       for (const folder of DEFAULT_FOLDERS) {
-        insertFolder.run(crypto.randomUUID(), userId, folder.name, folder.color, nowIso);
+        await dbRun(
+          'INSERT INTO folders (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)',
+          [crypto.randomUUID(), userId, folder.name, folder.color, nowIso]
+        );
       }
 
-      const { rawToken } = createSession(userId);
+      const { rawToken } = await createSession(userId);
       setSessionCookie(req, res, rawToken);
 
       res.status(201).json({
@@ -381,11 +448,10 @@ async function startServer() {
         return;
       }
 
-      const userRow = db
-        .prepare(
-          'SELECT id, email, full_name, password_hash, storage_quota_bytes, theme_preference, created_at FROM users WHERE email = ?'
-        )
-        .get(email) as UserRow | undefined;
+      const userRow = await dbGet<UserRow>(
+        'SELECT id, email, full_name, password_hash, storage_quota_bytes, theme_preference, created_at FROM users WHERE email = ?',
+        [email]
+      );
 
       if (!userRow) {
         res.status(401).json({ error: 'Invalid email or password.' });
@@ -398,10 +464,9 @@ async function startServer() {
         return;
       }
 
-      // Clean expired sessions opportunistically
-      db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
+      await dbRun('DELETE FROM sessions WHERE expires_at <= ?', [new Date().toISOString()]);
 
-      const { rawToken } = createSession(userRow.id);
+      const { rawToken } = await createSession(userRow.id);
       setSessionCookie(req, res, rawToken);
 
       res.json({
@@ -410,7 +475,7 @@ async function startServer() {
           id: userRow.id,
           email: userRow.email,
           fullName: userRow.full_name,
-          storageQuotaBytes: userRow.storage_quota_bytes,
+          storageQuotaBytes: Number(userRow.storage_quota_bytes),
           themePreference: userRow.theme_preference === 'light' ? 'light' : 'dark',
           createdAt: userRow.created_at,
         },
@@ -421,47 +486,56 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/logout', (req, res) => {
-    const { token } = extractBearerOrCookieToken(req);
-    if (token) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSessionToken(token));
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const { token } = extractBearerOrCookieToken(req);
+      if (token) {
+        await dbRun('DELETE FROM sessions WHERE token_hash = ?', [hashSessionToken(token)]);
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
     }
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     res.json({ user: req.user });
   });
 
-  app.patch('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : user.fullName;
-    const themePreference =
-      req.body?.themePreference === 'light' || req.body?.themePreference === 'dark'
-        ? req.body.themePreference
-        : user.themePreference;
+  app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : user.fullName;
+      const themePreference =
+        req.body?.themePreference === 'light' || req.body?.themePreference === 'dark'
+          ? req.body.themePreference
+          : user.themePreference;
 
-    if (fullName.length < 2 || fullName.length > 80) {
-      res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
-      return;
-    }
+      if (fullName.length < 2 || fullName.length > 80) {
+        res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+        return;
+      }
 
-    const nowIso = new Date().toISOString();
-    db.prepare('UPDATE users SET full_name = ?, theme_preference = ?, updated_at = ? WHERE id = ?').run(
-      fullName,
-      themePreference,
-      nowIso,
-      user.id
-    );
-
-    res.json({
-      user: {
-        ...user,
+      const nowIso = new Date().toISOString();
+      await dbRun('UPDATE users SET full_name = ?, theme_preference = ?, updated_at = ? WHERE id = ?', [
         fullName,
         themePreference,
-      },
-    });
+        nowIso,
+        user.id,
+      ]);
+
+      res.json({
+        user: {
+          ...user,
+          fullName,
+          themePreference,
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to update profile.' });
+    }
   });
 
   app.post('/api/auth/password', requireAuth, async (req: AuthedRequest, res) => {
@@ -475,9 +549,9 @@ async function startServer() {
         return;
       }
 
-      const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as
-        | { password_hash: string }
-        | undefined;
+      const row = await dbGet<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', [
+        user.id,
+      ]);
       if (!row) {
         res.status(404).json({ error: 'Account not found.' });
         return;
@@ -490,18 +564,17 @@ async function startServer() {
       }
 
       const newHash = await bcrypt.hash(newPassword, 12);
-      db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      await dbRun('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
         newHash,
         new Date().toISOString(),
-        user.id
-      );
+        user.id,
+      ]);
 
-      // Revoke other active sessions for this user
       if (req.sessionTokenHash) {
-        db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(
+        await dbRun('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', [
           user.id,
-          req.sessionTokenHash
-        );
+          req.sessionTokenHash,
+        ]);
       }
 
       res.json({ ok: true });
@@ -512,196 +585,222 @@ async function startServer() {
   });
 
   // --- Folder Endpoints ---
-  app.get('/api/folders', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const rows = db
-      .prepare(
+  app.get('/api/folders', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const rows = await dbAll<{
+        id: string;
+        name: string;
+        color: string;
+        created_at: string;
+        doc_count: number | string;
+        total_bytes: number | string;
+      }>(
         `SELECT f.id, f.name, f.color, f.created_at,
                 COUNT(d.id) AS doc_count,
                 COALESCE(SUM(d.size_bytes), 0) AS total_bytes
          FROM folders f
          LEFT JOIN documents d ON d.folder_id = f.id AND d.user_id = f.user_id
          WHERE f.user_id = ?
-         GROUP BY f.id
-         ORDER BY f.name COLLATE NOCASE ASC`
-      )
-      .all(user.id) as Array<{
-      id: string;
-      name: string;
-      color: string;
-      created_at: string;
-      doc_count: number;
-      total_bytes: number;
-    }>;
+         GROUP BY f.id, f.name, f.color, f.created_at
+         ORDER BY LOWER(f.name) ASC`,
+        [user.id]
+      );
 
-    res.json({
-      folders: rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        color: r.color,
-        createdAt: r.created_at,
-        documentCount: Number(r.doc_count),
-        totalBytes: Number(r.total_bytes),
-      })),
-    });
+      res.json({
+        folders: rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          color: r.color,
+          createdAt: r.created_at,
+          documentCount: Number(r.doc_count),
+          totalBytes: Number(r.total_bytes),
+        })),
+      });
+    } catch (err) {
+      console.error('Folders fetch error:', err);
+      res.status(500).json({ error: 'Unable to load folders.' });
+    }
   });
 
-  app.post('/api/folders', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const color = typeof req.body?.color === 'string' && VALID_FOLDER_COLORS.has(req.body.color)
-      ? req.body.color
-      : 'indigo';
+  app.post('/api/folders', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const color =
+        typeof req.body?.color === 'string' && VALID_FOLDER_COLORS.has(req.body.color)
+          ? req.body.color
+          : 'indigo';
 
-    if (!name || name.length > 50) {
-      res.status(400).json({ error: 'Folder name must be between 1 and 50 characters.' });
-      return;
-    }
+      if (!name || name.length > 50) {
+        res.status(400).json({ error: 'Folder name must be between 1 and 50 characters.' });
+        return;
+      }
 
-    const dup = db
-      .prepare('SELECT id FROM folders WHERE user_id = ? AND lower(name) = lower(?)')
-      .get(user.id, name);
-    if (dup) {
-      res.status(409).json({ error: 'A folder with this name already exists.' });
-      return;
-    }
+      const dup = await dbGet<{ id: string }>(
+        'SELECT id FROM folders WHERE user_id = ? AND lower(name) = lower(?)',
+        [user.id, name]
+      );
+      if (dup) {
+        res.status(409).json({ error: 'A folder with this name already exists.' });
+        return;
+      }
 
-    const id = crypto.randomUUID();
-    const createdAt = new Date().toISOString();
-    db.prepare('INSERT INTO folders (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      id,
-      user.id,
-      name,
-      color,
-      createdAt
-    );
-
-    res.status(201).json({
-      folder: { id, name, color, createdAt, documentCount: 0, totalBytes: 0 },
-    });
-  });
-
-  app.patch('/api/folders/:id', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const folderId = req.params.id;
-    const existing = db
-      .prepare('SELECT id, name, color, created_at FROM folders WHERE id = ? AND user_id = ?')
-      .get(folderId, user.id) as { id: string; name: string; color: string; created_at: string } | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Folder not found.' });
-      return;
-    }
-
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
-    const color =
-      typeof req.body?.color === 'string' && VALID_FOLDER_COLORS.has(req.body.color)
-        ? req.body.color
-        : existing.color;
-
-    if (!name || name.length > 50) {
-      res.status(400).json({ error: 'Folder name must be between 1 and 50 characters.' });
-      return;
-    }
-
-    db.prepare('UPDATE folders SET name = ?, color = ? WHERE id = ? AND user_id = ?').run(
-      name,
-      color,
-      folderId,
-      user.id
-    );
-
-    res.json({
-      folder: {
-        id: existing.id,
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      await dbRun('INSERT INTO folders (id, user_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)', [
+        id,
+        user.id,
         name,
         color,
-        createdAt: existing.created_at,
-      },
-    });
+        createdAt,
+      ]);
+
+      res.status(201).json({
+        folder: { id, name, color, createdAt, documentCount: 0, totalBytes: 0 },
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to create folder.' });
+    }
   });
 
-  app.delete('/api/folders/:id', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const result = db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').run(req.params.id, user.id);
-    if (result.changes === 0) {
-      res.status(404).json({ error: 'Folder not found.' });
-      return;
+  app.patch('/api/folders/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const folderId = req.params.id;
+      const existing = await dbGet<{ id: string; name: string; color: string; created_at: string }>(
+        'SELECT id, name, color, created_at FROM folders WHERE id = ? AND user_id = ?',
+        [folderId, user.id]
+      );
+
+      if (!existing) {
+        res.status(404).json({ error: 'Folder not found.' });
+        return;
+      }
+
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
+      const color =
+        typeof req.body?.color === 'string' && VALID_FOLDER_COLORS.has(req.body.color)
+          ? req.body.color
+          : existing.color;
+
+      if (!name || name.length > 50) {
+        res.status(400).json({ error: 'Folder name must be between 1 and 50 characters.' });
+        return;
+      }
+
+      await dbRun('UPDATE folders SET name = ?, color = ? WHERE id = ? AND user_id = ?', [
+        name,
+        color,
+        folderId,
+        user.id,
+      ]);
+
+      res.json({
+        folder: {
+          id: existing.id,
+          name,
+          color,
+          createdAt: existing.created_at,
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to update folder.' });
     }
-    res.json({ ok: true });
+  });
+
+  app.delete('/api/folders/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const result = await dbRun('DELETE FROM folders WHERE id = ? AND user_id = ?', [
+        req.params.id,
+        user.id,
+      ]);
+      if (result.changes === 0) {
+        res.status(404).json({ error: 'Folder not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Unable to delete folder.' });
+    }
   });
 
   // --- Document Endpoints ---
-  app.get('/api/documents', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-    const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
-    const folderFilter = typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
-    const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
-    const sort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'newest';
+  app.get('/api/documents', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+      const folderFilter = typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
+      const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const sort = typeof req.query.sort === 'string' ? req.query.sort.trim() : 'newest';
 
-    const allRows = db
-      .prepare(
+      const allRows = await dbAll<DocumentRow>(
         `SELECT d.*, f.name AS folder_name
          FROM documents d
          LEFT JOIN folders f ON f.id = d.folder_id AND f.user_id = d.user_id
          WHERE d.user_id = ?
-         ORDER BY d.created_at DESC`
-      )
-      .all(user.id) as unknown as DocumentRow[];
+         ORDER BY d.created_at DESC`,
+        [user.id]
+      );
 
-    let totalBytes = 0;
-    const categoryCounts: Record<string, number> = {};
-    const typeCounts: Record<string, number> = { all: allRows.length, pdf: 0, image: 0, office: 0, text: 0 };
+      let totalBytes = 0;
+      const categoryCounts: Record<string, number> = {};
+      const typeCounts: Record<string, number> = { all: allRows.length, pdf: 0, image: 0, office: 0, text: 0 };
 
-    for (const row of allRows) {
-      totalBytes += row.size_bytes;
-      categoryCounts[row.category] = (categoryCounts[row.category] || 0) + 1;
-      const grp = getFileTypeGroup(row.extension);
-      typeCounts[grp] = (typeCounts[grp] || 0) + 1;
+      for (const row of allRows) {
+        totalBytes += Number(row.size_bytes);
+        categoryCounts[row.category] = (categoryCounts[row.category] || 0) + 1;
+        const grp = getFileTypeGroup(row.extension);
+        typeCounts[grp] = (typeCounts[grp] || 0) + 1;
+      }
+
+      let filtered = allRows.filter((row) => {
+        if (query && !row.original_name.toLowerCase().includes(query)) {
+          return false;
+        }
+        if (typeFilter && typeFilter !== 'all' && getFileTypeGroup(row.extension) !== typeFilter) {
+          return false;
+        }
+        if (folderFilter === 'unfiled' && row.folder_id !== null) {
+          return false;
+        }
+        if (folderFilter && folderFilter !== 'all' && folderFilter !== 'unfiled' && row.folder_id !== folderFilter) {
+          return false;
+        }
+        if (categoryFilter && categoryFilter !== 'all' && row.category !== categoryFilter) {
+          return false;
+        }
+        return true;
+      });
+
+      if (sort === 'oldest') {
+        filtered = filtered.slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
+      } else if (sort === 'name') {
+        filtered = filtered.slice().sort((a, b) => a.original_name.localeCompare(b.original_name));
+      } else if (sort === 'size') {
+        filtered = filtered.slice().sort((a, b) => Number(b.size_bytes) - Number(a.size_bytes));
+      }
+
+      res.json({
+        documents: filtered.map(serializeDocument),
+        stats: {
+          totalDocuments: allRows.length,
+          totalBytes,
+          quotaBytes: user.storageQuotaBytes,
+          categoryCounts,
+          typeCounts,
+        },
+      });
+    } catch (err) {
+      console.error('Documents list error:', err);
+      res.status(500).json({ error: 'Unable to load documents.' });
     }
-
-    let filtered = allRows.filter((row) => {
-      if (query && !row.original_name.toLowerCase().includes(query)) {
-        return false;
-      }
-      if (typeFilter && typeFilter !== 'all' && getFileTypeGroup(row.extension) !== typeFilter) {
-        return false;
-      }
-      if (folderFilter === 'unfiled' && row.folder_id !== null) {
-        return false;
-      }
-      if (folderFilter && folderFilter !== 'all' && folderFilter !== 'unfiled' && row.folder_id !== folderFilter) {
-        return false;
-      }
-      if (categoryFilter && categoryFilter !== 'all' && row.category !== categoryFilter) {
-        return false;
-      }
-      return true;
-    });
-
-    if (sort === 'oldest') {
-      filtered = filtered.slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
-    } else if (sort === 'name') {
-      filtered = filtered.slice().sort((a, b) => a.original_name.localeCompare(b.original_name));
-    } else if (sort === 'size') {
-      filtered = filtered.slice().sort((a, b) => b.size_bytes - a.size_bytes);
-    }
-
-    res.json({
-      documents: filtered.map(serializeDocument),
-      stats: {
-        totalDocuments: allRows.length,
-        totalBytes,
-        quotaBytes: user.storageQuotaBytes,
-        categoryCounts,
-        typeCounts,
-      },
-    });
   });
 
   app.post('/api/documents/upload', requireAuth, (req: AuthedRequest, res) => {
-    upload.array('files', 10)(req, res, (multerErr) => {
+    upload.array('files', 10)(req, res, async (multerErr) => {
       if (multerErr) {
         if (multerErr instanceof multer.MulterError && multerErr.code === 'LIMIT_FILE_SIZE') {
           res.status(413).json({ error: 'Each file must be 25 MB or smaller.' });
@@ -722,9 +821,10 @@ async function startServer() {
       let folderId: string | null = null;
       let folderName: string | null = null;
       if (rawFolderId) {
-        const folderRow = db
-          .prepare('SELECT id, name FROM folders WHERE id = ? AND user_id = ?')
-          .get(rawFolderId, user.id) as { id: string; name: string } | undefined;
+        const folderRow = await dbGet<{ id: string; name: string }>(
+          'SELECT id, name FROM folders WHERE id = ? AND user_id = ?',
+          [rawFolderId, user.id]
+        );
         if (!folderRow) {
           res.status(400).json({ error: 'Selected folder does not exist.' });
           return;
@@ -736,10 +836,11 @@ async function startServer() {
       const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : 'Personal';
       const category = VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'Personal';
 
-      const usedRow = db
-        .prepare('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM documents WHERE user_id = ?')
-        .get(user.id) as { used: number };
-      let currentUsed = Number(usedRow.used);
+      const usedRow = await dbGet<{ used: number | string }>(
+        'SELECT COALESCE(SUM(size_bytes), 0) AS used FROM documents WHERE user_id = ?',
+        [user.id]
+      );
+      let currentUsed = Number(usedRow?.used ?? 0);
 
       const batchSize = files.reduce((acc, f) => acc + f.size, 0);
       if (currentUsed + batchSize > user.storageQuotaBytes) {
@@ -748,7 +849,7 @@ async function startServer() {
       }
 
       const createdDocs = [];
-      const writtenPaths: string[] = [];
+      const storedKeys: string[] = [];
 
       try {
         for (const file of files) {
@@ -756,7 +857,9 @@ async function startServer() {
           const ext = path.extname(cleanName).slice(1).toLowerCase();
           const typeMeta = ALLOWED_EXTENSIONS.get(ext);
           if (!typeMeta) {
-            throw new Error(`Unsupported file type ".${ext || 'unknown'}". Allowed: PDF, JPG, PNG, WEBP, GIF, DOCX, XLSX, PPTX, CSV, TXT, MD.`);
+            throw new Error(
+              `Unsupported file type ".${ext || 'unknown'}". Allowed: PDF, JPG, PNG, WEBP, GIF, DOCX, XLSX, PPTX, CSV, TXT, MD.`
+            );
           }
           if (!validateFileSignature(ext, file.buffer)) {
             throw new Error(`File "${cleanName}" failed format integrity verification.`);
@@ -766,28 +869,27 @@ async function startServer() {
           const nowIso = new Date().toISOString();
           const digest = sha256Hex(file.buffer);
           const encrypted = encryptDocumentBuffer(file.buffer, user.id, docId);
-          const { relativePath, absolutePath } = resolveSafeStoragePath(user.id, docId);
+          const relativePath = await putEncryptedDocument(user.id, docId, encrypted);
+          storedKeys.push(relativePath);
 
-          fs.writeFileSync(absolutePath, encrypted, { mode: 0o600 });
-          writtenPaths.push(absolutePath);
-
-          db.prepare(
+          await dbRun(
             `INSERT INTO documents
              (id, user_id, folder_id, category, original_name, mime_type, extension, size_bytes, sha256, storage_path, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(
-            docId,
-            user.id,
-            folderId,
-            category,
-            cleanName,
-            typeMeta.mime,
-            ext,
-            file.size,
-            digest,
-            relativePath,
-            nowIso,
-            nowIso
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              docId,
+              user.id,
+              folderId,
+              category,
+              cleanName,
+              typeMeta.mime,
+              ext,
+              file.size,
+              digest,
+              relativePath,
+              nowIso,
+              nowIso,
+            ]
           );
 
           currentUsed += file.size;
@@ -809,10 +911,8 @@ async function startServer() {
 
         res.status(201).json({ documents: createdDocs });
       } catch (err) {
-        for (const p of writtenPaths) {
-          if (fs.existsSync(p)) {
-            fs.unlinkSync(p);
-          }
+        for (const key of storedKeys) {
+          await deleteEncryptedDocument(key).catch(() => {});
         }
         const message = err instanceof Error ? err.message : 'Failed to encrypt and store uploaded file.';
         res.status(400).json({ error: message });
@@ -820,25 +920,25 @@ async function startServer() {
     });
   });
 
-  app.get('/api/documents/:id/content', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/documents/:id/content', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      const doc = db
-        .prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?')
-        .get(req.params.id, user.id) as DocumentRow | undefined;
+      const doc = await dbGet<DocumentRow>(
+        'SELECT * FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
       if (!doc) {
         res.status(404).json({ error: 'Document not found.' });
         return;
       }
 
-      const absPath = resolveExistingStoragePath(doc.storage_path);
-      if (!fs.existsSync(absPath)) {
+      const encryptedPayload = await getEncryptedDocument(doc.storage_path);
+      if (!encryptedPayload) {
         res.status(404).json({ error: 'Encrypted file missing from vault storage.' });
         return;
       }
 
-      const encryptedPayload = fs.readFileSync(absPath);
       const plaintext = decryptDocumentBuffer(encryptedPayload, user.id, doc.id);
       if (sha256Hex(plaintext) !== doc.sha256) {
         res.status(500).json({ error: 'Document integrity check failed.' });
@@ -861,79 +961,82 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/documents/:id', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const doc = db
-      .prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?')
-      .get(req.params.id, user.id) as DocumentRow | undefined;
-
-    if (!doc) {
-      res.status(404).json({ error: 'Document not found.' });
-      return;
-    }
-
-    let nextFolderId: string | null = doc.folder_id;
-    if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'folderId')) {
-      if (req.body.folderId === null || req.body.folderId === '') {
-        nextFolderId = null;
-      } else if (typeof req.body.folderId === 'string') {
-        const folderExists = db
-          .prepare('SELECT id FROM folders WHERE id = ? AND user_id = ?')
-          .get(req.body.folderId, user.id);
-        if (!folderExists) {
-          res.status(400).json({ error: 'Target folder not found.' });
-          return;
-        }
-        nextFolderId = req.body.folderId;
-      }
-    }
-
-    const nextCategory =
-      typeof req.body?.category === 'string' && VALID_CATEGORIES.has(req.body.category)
-        ? req.body.category
-        : doc.category;
-
-    let nextName = doc.original_name;
-    if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
-      const sanitized = sanitizeFilename(req.body.originalName.trim());
-      nextName = sanitized.includes('.') ? sanitized : `${sanitized}.${doc.extension}`;
-    }
-
-    const updatedAt = new Date().toISOString();
-    db.prepare(
-      'UPDATE documents SET folder_id = ?, category = ?, original_name = ?, updated_at = ? WHERE id = ? AND user_id = ?'
-    ).run(nextFolderId, nextCategory, nextName, updatedAt, doc.id, user.id);
-
-    const updated = db
-      .prepare(
-        `SELECT d.*, f.name AS folder_name
-         FROM documents d
-         LEFT JOIN folders f ON f.id = d.folder_id AND f.user_id = d.user_id
-         WHERE d.id = ? AND d.user_id = ?`
-      )
-      .get(doc.id, user.id) as unknown as DocumentRow;
-
-    res.json({ document: serializeDocument(updated) });
-  });
-
-  app.delete('/api/documents/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      const doc = db
-        .prepare('SELECT id, storage_path FROM documents WHERE id = ? AND user_id = ?')
-        .get(req.params.id, user.id) as { id: string; storage_path: string } | undefined;
+      const doc = await dbGet<DocumentRow>(
+        'SELECT * FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
       if (!doc) {
         res.status(404).json({ error: 'Document not found.' });
         return;
       }
 
-      const absPath = resolveExistingStoragePath(doc.storage_path);
-      if (fs.existsSync(absPath)) {
-        fs.unlinkSync(absPath);
+      let nextFolderId: string | null = doc.folder_id;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'folderId')) {
+        if (req.body.folderId === null || req.body.folderId === '') {
+          nextFolderId = null;
+        } else if (typeof req.body.folderId === 'string') {
+          const folderExists = await dbGet<{ id: string }>(
+            'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+            [req.body.folderId, user.id]
+          );
+          if (!folderExists) {
+            res.status(400).json({ error: 'Target folder not found.' });
+            return;
+          }
+          nextFolderId = req.body.folderId;
+        }
       }
 
-      db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(doc.id, user.id);
+      const nextCategory =
+        typeof req.body?.category === 'string' && VALID_CATEGORIES.has(req.body.category)
+          ? req.body.category
+          : doc.category;
+
+      let nextName = doc.original_name;
+      if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
+        const sanitized = sanitizeFilename(req.body.originalName.trim());
+        nextName = sanitized.includes('.') ? sanitized : `${sanitized}.${doc.extension}`;
+      }
+
+      const updatedAt = new Date().toISOString();
+      await dbRun(
+        'UPDATE documents SET folder_id = ?, category = ?, original_name = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+        [nextFolderId, nextCategory, nextName, updatedAt, doc.id, user.id]
+      );
+
+      const updated = await dbGet<DocumentRow>(
+        `SELECT d.*, f.name AS folder_name
+         FROM documents d
+         LEFT JOIN folders f ON f.id = d.folder_id AND f.user_id = d.user_id
+         WHERE d.id = ? AND d.user_id = ?`,
+        [doc.id, user.id]
+      );
+
+      res.json({ document: serializeDocument(updated!) });
+    } catch {
+      res.status(500).json({ error: 'Unable to update document.' });
+    }
+  });
+
+  app.delete('/api/documents/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const doc = await dbGet<{ id: string; storage_path: string }>(
+        'SELECT id, storage_path FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
+
+      if (!doc) {
+        res.status(404).json({ error: 'Document not found.' });
+        return;
+      }
+
+      await deleteEncryptedDocument(doc.storage_path);
+      await dbRun('DELETE FROM documents WHERE id = ? AND user_id = ?', [doc.id, user.id]);
       res.json({ ok: true });
     } catch (err) {
       console.error('Delete error:', err);
@@ -942,32 +1045,30 @@ async function startServer() {
   });
 
   // --- OCR & Smart Extraction Endpoints (Encrypted at rest, zero PII logging) ---
-  app.get('/api/documents/:id/ocr', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/documents/:id/ocr', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      const doc = db
-        .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-        .get(req.params.id, user.id) as { id: string } | undefined;
+      const doc = await dbGet<{ id: string }>(
+        'SELECT id FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
       if (!doc) {
         res.status(404).json({ error: 'Document not found.' });
         return;
       }
 
-      const ocrRow = db
-        .prepare(
-          'SELECT encrypted_payload, engine, page_count, detected_type, created_at, updated_at FROM document_ocr WHERE document_id = ? AND user_id = ?'
-        )
-        .get(doc.id, user.id) as
-        | {
-            encrypted_payload: Uint8Array;
-            engine: string;
-            page_count: number;
-            detected_type: string;
-            created_at: string;
-            updated_at: string;
-          }
-        | undefined;
+      const ocrRow = await dbGet<{
+        encrypted_payload: Uint8Array | Buffer;
+        engine: string;
+        page_count: number;
+        detected_type: string;
+        created_at: string;
+        updated_at: string;
+      }>(
+        'SELECT encrypted_payload, engine, page_count, detected_type, created_at, updated_at FROM document_ocr WHERE document_id = ? AND user_id = ?',
+        [doc.id, user.id]
+      );
 
       if (!ocrRow) {
         res.json({ exists: false, ocr: null });
@@ -992,7 +1093,7 @@ async function startServer() {
           fields: Array.isArray(parsed.fields) ? parsed.fields : [],
           detectedType: ocrRow.detected_type,
           engine: ocrRow.engine,
-          pageCount: ocrRow.page_count,
+          pageCount: Number(ocrRow.page_count),
           createdAt: ocrRow.created_at,
           updatedAt: ocrRow.updated_at,
         },
@@ -1002,12 +1103,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/documents/:id/ocr', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/documents/:id/ocr', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      const doc = db
-        .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-        .get(req.params.id, user.id) as { id: string } | undefined;
+      const doc = await dbGet<{ id: string }>(
+        'SELECT id FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
       if (!doc) {
         res.status(404).json({ error: 'Document not found.' });
@@ -1030,7 +1132,7 @@ async function startServer() {
       const encrypted = encryptOcrPayload(payloadJson, user.id, doc.id);
       const nowIso = new Date().toISOString();
 
-      db.prepare(
+      await dbRun(
         `INSERT INTO document_ocr (document_id, user_id, encrypted_payload, engine, page_count, detected_type, field_count, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(document_id) DO UPDATE SET
@@ -1039,17 +1141,18 @@ async function startServer() {
            page_count = excluded.page_count,
            detected_type = excluded.detected_type,
            field_count = excluded.field_count,
-           updated_at = excluded.updated_at`
-      ).run(
-        doc.id,
-        user.id,
-        encrypted,
-        engine,
-        pageCount,
-        smart.detectedType,
-        smart.fields.length,
-        nowIso,
-        nowIso
+           updated_at = excluded.updated_at`,
+        [
+          doc.id,
+          user.id,
+          encrypted,
+          engine,
+          pageCount,
+          smart.detectedType,
+          smart.fields.length,
+          nowIso,
+          nowIso,
+        ]
       );
 
       res.json({
@@ -1069,12 +1172,13 @@ async function startServer() {
     }
   });
 
-  app.put('/api/documents/:id/ocr', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/documents/:id/ocr', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
-      const doc = db
-        .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-        .get(req.params.id, user.id) as { id: string } | undefined;
+      const doc = await dbGet<{ id: string }>(
+        'SELECT id FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
       if (!doc) {
         res.status(404).json({ error: 'Document not found.' });
@@ -1085,11 +1189,15 @@ async function startServer() {
       const reparse = req.body?.reparse === true;
       const incomingFields = Array.isArray(req.body?.fields) ? req.body.fields : null;
 
-      const existing = db
-        .prepare('SELECT engine, page_count, detected_type, created_at FROM document_ocr WHERE document_id = ? AND user_id = ?')
-        .get(doc.id, user.id) as
-        | { engine: string; page_count: number; detected_type: string; created_at: string }
-        | undefined;
+      const existing = await dbGet<{
+        engine: string;
+        page_count: number;
+        detected_type: string;
+        created_at: string;
+      }>(
+        'SELECT engine, page_count, detected_type, created_at FROM document_ocr WHERE document_id = ? AND user_id = ?',
+        [doc.id, user.id]
+      );
 
       let fields: ExtractedField[];
       let detectedType = existing?.detected_type ?? 'general';
@@ -1123,30 +1231,21 @@ async function startServer() {
       }
 
       const engine = existing?.engine ?? 'manual-edit';
-      const pageCount = existing?.page_count ?? 1;
+      const pageCount = Number(existing?.page_count ?? 1);
       const nowIso = new Date().toISOString();
       const createdAt = existing?.created_at ?? nowIso;
 
       const encrypted = encryptOcrPayload(JSON.stringify({ rawText, fields }), user.id, doc.id);
 
-      db.prepare(
+      await dbRun(
         `INSERT INTO document_ocr (document_id, user_id, encrypted_payload, engine, page_count, detected_type, field_count, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(document_id) DO UPDATE SET
            encrypted_payload = excluded.encrypted_payload,
            detected_type = excluded.detected_type,
            field_count = excluded.field_count,
-           updated_at = excluded.updated_at`
-      ).run(
-        doc.id,
-        user.id,
-        encrypted,
-        engine,
-        pageCount,
-        detectedType,
-        fields.length,
-        createdAt,
-        nowIso
+           updated_at = excluded.updated_at`,
+        [doc.id, user.id, encrypted, engine, pageCount, detectedType, fields.length, createdAt, nowIso]
       );
 
       res.json({
@@ -1166,39 +1265,65 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/documents/:id/ocr', requireAuth, (req: AuthedRequest, res) => {
-    const user = req.user!;
-    const doc = db
-      .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-      .get(req.params.id, user.id) as { id: string } | undefined;
+  app.delete('/api/documents/:id/ocr', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.user!;
+      const doc = await dbGet<{ id: string }>(
+        'SELECT id FROM documents WHERE id = ? AND user_id = ?',
+        [req.params.id, user.id]
+      );
 
-    if (!doc) {
-      res.status(404).json({ error: 'Document not found.' });
+      if (!doc) {
+        res.status(404).json({ error: 'Document not found.' });
+        return;
+      }
+
+      await dbRun('DELETE FROM document_ocr WHERE document_id = ? AND user_id = ?', [doc.id, user.id]);
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Unable to delete OCR data.' });
+    }
+  });
+
+  // Unmatched /api/* JSON 404 handler + CORS error handler
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    if (err.message.includes('not permitted by CORS')) {
+      res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
       return;
     }
-
-    db.prepare('DELETE FROM document_ocr WHERE document_id = ? AND user_id = ?').run(doc.id, user.id);
-    res.json({ ok: true });
+    res.status(500).json({ error: 'Internal server error.' });
   });
 
   // --- Frontend Serving ---
+  const serveFrontend = process.env.SERVE_FRONTEND !== 'false';
+  const distDir = path.resolve(process.cwd(), 'dist');
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+  } else if (serveFrontend && fs.existsSync(path.join(distDir, 'index.html'))) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    app.get('/', (_req, res) => {
+      res.json({ service: 'CipherVault API', status: 'ok', health: '/api/health' });
     });
   }
 
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
-    console.log(`CipherVault server listening on http://0.0.0.0:${port}`);
+    console.log(
+      `CipherVault server listening on http://0.0.0.0:${port} (db=${isPostgres ? 'postgresql' : 'sqlite'}, storage=${storageDriver})`
+    );
   });
 }
 
