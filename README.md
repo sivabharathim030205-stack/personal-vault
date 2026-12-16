@@ -1,85 +1,104 @@
 # CipherVault — Personal Document Vault
 
-CipherVault is a full-stack, installable Progressive Web App (PWA) for securely storing, organizing, previewing, extracting text via local OCR, and managing personal documents with **AES-256-GCM encryption at rest**, **per-user HKDF key derivation**, **SHA-256 integrity verification**, and **isolated user accounts**.
+CipherVault is a single-user, password-protected **Personal Document Vault** designed to run **100% on Vercel** (React + Vite frontend, Vercel Serverless API routes under `/api/`, managed PostgreSQL metadata storage, and private Vercel Blob encrypted file storage).
 
 ---
 
 ## Architecture Overview
 
-- **Frontend (Vercel)**: React + TypeScript + Vite SPA (`src/`) with `VITE_API_BASE_URL` pointing to the deployed Express API, SPA routing rules in `vercel.json`, and local WebAssembly Tesseract OCR (`tesseract.js`) + `pdfjs-dist` + `mammoth`.
-- **Backend (Render / Node 22)**: Express + TypeScript (`server.ts`) with strict CORS allowlisting (`https://personal-vault-five.vercel.app`), `bcryptjs` password hashing, session token verification (`Bearer` + `HttpOnly; Secure; SameSite=None; Partitioned` cookies), and AES-256-GCM encryption.
-- **Database**:
-  - **Production**: PostgreSQL (`DATABASE_URL`) with automatic schema creation on startup.
-  - **Local / Preview**: SQLite (`data/vault.db`) automatically when `DATABASE_URL` is unset.
-- **Encrypted File Storage**:
-  - **Production**: Private S3-compatible object storage (`S3_BUCKET`, works with Cloudflare R2, AWS S3, Backblaze B2, Supabase Storage S3) storing AES-256-GCM `.enc` payloads.
-  - **Local / Preview**: Confined `vault_storage/` directory when `S3_BUCKET` is unset.
-- **Python Flask Companion**: Optional Flask backend in `backend_flask/app.py` and `backend_flask/requirements.txt`.
+- **Frontend (`src/`)**: React + TypeScript + Vite SPA + installable PWA with same-origin relative API calls (`/api/...`), PDF/image/DOCX in-app preview, Tesseract OCR extraction + smart field copy, drag-and-drop upload, folders, categories, search, and 15-minute inactivity auto-lock.
+- **Serverless API (`api/` + `server/`)**: Vercel Serverless Functions (`/api/auth/*`, `/api/folders/*`, `/api/documents/*`, `/api/health`) sharing clean TypeScript handlers in `server/handlers.ts`.
+- **Database (`sql/schema.sql`, `server/db.ts`)**: Managed **PostgreSQL** (`DATABASE_URL`, e.g., Neon or Vercel Postgres) storing vault owner credentials (`bcryptjs` hash), sessions (`last_activity_at` for 15-minute inactivity lock), persistent brute-force rate limits (`auth_rate_limits`), folders, document metadata, and encrypted OCR records.
+- **Encrypted File Storage (`server/crypto.ts`, `server/storage.ts`)**: Every uploaded file is authenticated-encrypted with **AES-256-GCM** (per-vault HKDF key derived from `ENCRYPTION_KEY`, random 96-bit IV, AAD binding, SHA-256 checksum) before uploading to **Vercel Blob (`access: 'private'`)**. Raw files are never stored in PostgreSQL or public storage.
 
 ---
 
-## Why the Vercel Sign-In 404 Happened & How It Is Fixed
+## Folder Structure
 
-Vercel serves the static React build (`dist/`), which has no Express backend at `/api/*`, causing `POST /api/auth/login` and `POST /api/auth/register` to return `404 Not Found` when sent to relative `/api/...` paths.
-
-This repository fixes it by:
-1. Routing frontend API requests through `VITE_API_BASE_URL` in `src/api/client.ts`.
-2. Configuring `vercel.json` so React SPA routes rewrite to `/index.html` without rewriting `/api/*` or static assets.
-3. Adding strict origin-allowlisted CORS (`CORS_ORIGINS=https://personal-vault-five.vercel.app`) and API-only mode (`SERVE_FRONTEND=false`) to `server.ts`.
-4. Adding PostgreSQL (`DATABASE_URL`) and private S3-compatible object storage (`server/storage.ts`) + `render.yaml` for persistent production deployment on Render.
-
----
-
-## Production Deployment Guide
-
-### Step 1: Push Updated Source Code to GitHub
-```bash
-git add .
-git commit -m "Configure production Express backend, PostgreSQL, S3 storage, CORS, and Vercel routing"
-git push origin main
+```text
+├── api/
+│   ├── health.ts
+│   ├── auth/
+│   │   ├── status.ts          # GET  /api/auth/status
+│   │   ├── setup.ts           # POST /api/auth/setup (first-time password creation)
+│   │   ├── login.ts           # POST /api/auth/login
+│   │   ├── logout.ts          # POST /api/auth/logout
+│   │   ├── session.ts         # GET  /api/auth/session
+│   │   ├── me.ts              # GET  /api/auth/me (session alias)
+│   │   ├── profile.ts         # PATCH /api/auth/profile
+│   │   └── password.ts        # POST /api/auth/password
+│   ├── folders/
+│   │   ├── index.ts           # GET/POST /api/folders
+│   │   └── [id].ts            # PATCH/DELETE /api/folders/:id
+│   └── documents/
+│       ├── index.ts           # GET /api/documents
+│       ├── upload.ts          # POST /api/documents/upload (multipart -> AES-256-GCM -> Vercel Blob)
+│       ├── [id].ts            # GET/PATCH/DELETE /api/documents/:id
+│       └── [id]/
+│           ├── content.ts     # GET /api/documents/:id/content (decrypt stream)
+│           └── ocr.ts         # GET/POST/PUT/DELETE /api/documents/:id/ocr
+├── server/
+│   ├── auth.ts                # Signed HTTP-only cookies, 15-min idle expiry, CSRF origin guard, DB rate limit
+│   ├── crypto.ts              # AES-256-GCM encryption/decryption & HMAC cookie signing
+│   ├── db.ts                  # PostgreSQL pool + serverless cold-start schema bootstrap
+│   ├── handlers.ts            # Shared request handlers for Vercel Functions & local dev server
+│   └── storage.ts             # Vercel Blob private storage adapter
+├── sql/
+│   └── schema.sql             # PostgreSQL schema & migration script
+├── src/
+│   ├── api/client.ts          # Same-domain fetch client (no VITE_API_BASE_URL)
+│   ├── components/            # AuthScreen, Dashboard, PreviewModal, UploadModal, etc.
+│   ├── App.tsx                # Session bootstrap + 15-min inactivity auto-lock
+│   └── types.ts
+├── server.ts                  # Local Vite + Express dev server (port 3000)
+├── vercel.json                # Vercel build, function duration, and SPA rewrite rules
+└── .env.example               # Required environment variable template
 ```
 
-### Step 2: Deploy the Express Backend & PostgreSQL on Render
-1. Log in to **Render** (`https://dashboard.render.com`) and click **New + -> Blueprint**.
-2. Connect your GitHub repository containing `render.yaml`.
-3. Render automatically provisions:
-   - **`ciphervault-db`** (PostgreSQL database, linked via `DATABASE_URL`).
-   - **`ciphervault-api`** (Node 22 Express service running `node server.ts`).
-4. In the `ciphervault-api` **Environment** tab, configure your **Private Object Storage** variables (e.g., Cloudflare R2 or AWS S3):
-   - `S3_BUCKET` = your private bucket name
-   - `S3_REGION` = `auto` (for R2) or your AWS region (e.g. `us-east-1`)
-   - `S3_ENDPOINT` = your R2/B2 S3 endpoint URL (omit for standard AWS S3)
-   - `S3_ACCESS_KEY_ID` = your storage access key ID
-   - `S3_SECRET_ACCESS_KEY` = your storage secret access key
-   - Verify `VAULT_MASTER_KEY` is set (generated automatically by `render.yaml`, or set a strong 32+ char secret) and `CORS_ORIGINS` is `https://personal-vault-five.vercel.app`.
-5. Wait for the Render deploy to become **Live** and copy your Render URL (e.g. `https://ciphervault-api.onrender.com`).
-6. Confirm health check returns `200 OK`:
-   ```bash
-   curl https://ciphervault-api.onrender.com/api/health
-   ```
-   Expected JSON: `{"status":"ok","database":"postgresql","storage":"s3"}`.
-
-### Step 3: Configure Environment Variables & Redeploy on Vercel
-1. Open your **Vercel Dashboard** -> Select your `personal-vault` project -> **Settings -> Environment Variables**.
-2. Add:
-   - **Name**: `VITE_API_BASE_URL`
-   - **Value**: `https://ciphervault-api.onrender.com` *(your exact Render backend URL, with NO trailing slash)*
-   - **Environments**: Production (and Preview if desired)
-3. Go to **Deployments** -> click the **`...`** menu on the latest deployment -> **Redeploy** (ensures Vite bakes `VITE_API_BASE_URL` into the bundle).
-
 ---
 
-## Migrating Existing Local SQLite Data to PostgreSQL
+## Step-by-Step Vercel Deployment Guide
 
-If you have existing users, folders, documents, or OCR records in a local `data/vault.db` and `vault_storage/`:
+### 1. Provision a Managed PostgreSQL Database
+1. Create a free serverless PostgreSQL database on **Neon** (or via **Vercel Marketplace -> Neon / Postgres**).
+2. Copy the pooled connection string (`DATABASE_URL`, e.g. `postgresql://...?sslmode=require`).
+3. *(Optional)* Run `sql/schema.sql` using your database SQL editor or `psql "$DATABASE_URL" -f sql/schema.sql`. CipherVault also runs idempotent `CREATE TABLE IF NOT EXISTS` migrations automatically on first API cold start.
 
-1. Set `DATABASE_URL` (and `S3_*` variables if syncing encrypted `.enc` files to S3/R2) in your local `.env`.
-2. Ensure `VAULT_MASTER_KEY` matches the key used when those files were originally encrypted.
-3. Run:
-   ```bash
-   npm run migrate:pg
-   ```
-   The script (`scripts/migrate-sqlite-to-pg.ts`) idempotently copies all `users`, `folders`, `documents`, and encrypted `document_ocr` records into PostgreSQL (`ON CONFLICT DO NOTHING`) and uploads local `.enc` blobs to your private S3 bucket when `S3_BUCKET` is configured.
+### 2. Provision Vercel Blob Private Storage
+1. Open your project in the **Vercel Dashboard** -> **Storage** -> **Create Database / Store** -> **Blob**.
+2. Create a **Private** Blob store and connect it to your project (`Production`, `Preview`, and `Development`).
+3. Verify `BLOB_READ_WRITE_TOKEN` is added to your project's Environment Variables.
+
+### 3. Generate Strong Encryption & Session Secrets
+Run locally to generate two independent 64-character hex secrets:
+```bash
+node -e "console.log('SESSION_SECRET=' + require('crypto').randomBytes(32).toString('hex'))"
+node -e "console.log('ENCRYPTION_KEY=' + require('crypto').randomBytes(32).toString('hex'))"
+```
+
+### 4. Configure Vercel Environment Variables
+In **Vercel Dashboard -> Project -> Settings -> Environment Variables**, add:
+
+| Variable | Description |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string (`?sslmode=require`) |
+| `SESSION_SECRET` | 64-char random hex secret for HMAC-signing HTTP-only session cookies |
+| `ENCRYPTION_KEY` | 64-char random hex secret for AES-256-GCM key derivation (**keep safe; never rotate without re-encrypting files**) |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob read/write token for private encrypted blob storage |
+
+> Do **not** set `VITE_API_BASE_URL` or any external backend URL. All API requests stay on the same Vercel domain (`/api/...`).
+
+### 5. Deploy to Vercel
+Push your repository to GitHub and import/deploy it in Vercel (or run `vercel --prod`).
+- Build command: `npm run build`
+- Output directory: `dist`
+- Note: Direct serverless uploads on Vercel support up to **4.5 MB** per request payload.
+
+### 6. First-Time Vault Setup Flow
+1. Open your deployed Vercel URL.
+2. When no password exists yet, **Welcome to CipherVault** prompts you to enter **Password** and **Confirm Password** and click **Set Password**.
+3. After saving the bcrypt-hashed password, CipherVault transitions to the **Unlock Vault** login screen.
+4. Enter your password to unlock the vault. Sessions automatically lock after **15 minutes of inactivity** or when clicking **Lock Vault**.
 
 ---
 
@@ -87,24 +106,6 @@ If you have existing users, folders, documents, or OCR records in a local `data/
 
 ```bash
 npm install
-cp .env.example .env
-# Set a strong VAULT_MASTER_KEY in .env (leave VITE_API_BASE_URL empty for local same-origin dev)
 npm run dev
 ```
-Open `http://localhost:3000`.
-
----
-
-## End-to-End Production Verification Checklist
-
-1. Open `https://personal-vault-five.vercel.app/`.
-2. Create a new account (**Create Account** tab -> enter Full Name, Email, Password) — verify `POST /api/auth/register` returns `201`.
-3. Sign out (**Sign Out** in sidebar).
-4. Sign in with the created account — verify `POST /api/auth/login` returns `200` (not `404`).
-5. Refresh the browser page on the dashboard (if third-party cookies are enabled in browser, session persists; otherwise sign in again).
-6. Upload a PDF, JPG/PNG, or DOCX file — verify `POST /api/documents/upload` returns `201`.
-7. Click **Preview** — verify in-app PDF/Image/DOCX rendering works without downloading.
-8. Verify automatic **OCR** extracts readable text and detects Aadhaar/PAN/Name/DOB fields.
-9. Click individual **Copy** buttons and **Copy All Text** — confirm clipboard paste matches extracted text.
-10. Click **Download** to verify decrypted download, and **Delete** to confirm permanent deletion.
-11. Sign out and sign back in to confirm remaining documents and encrypted OCR records persist in PostgreSQL + S3.
+Open `http://localhost:3000`. In local development (when `NODE_ENV !== 'production'`), if `DATABASE_URL` and `BLOB_READ_WRITE_TOKEN` are unset, CipherVault falls back to local SQLite (`data/vault.db`) and local confined storage (`vault_storage/`). In Vercel / production, PostgreSQL (`DATABASE_URL`), `SESSION_SECRET`, `ENCRYPTION_KEY`, and `BLOB_READ_WRITE_TOKEN` are strictly required.

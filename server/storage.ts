@@ -1,37 +1,29 @@
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
+import { del, get, put } from '@vercel/blob';
 import fs from 'node:fs';
 import { resolveExistingStoragePath, resolveSafeStoragePath } from './crypto.ts';
+import { IS_PRODUCTION } from './db.ts';
 
-const S3_BUCKET = process.env.S3_BUCKET?.trim() || '';
-const S3_ACCESS_KEY_ID = process.env.S3_ACCESS_KEY_ID?.trim() || '';
-const S3_SECRET_ACCESS_KEY = process.env.S3_SECRET_ACCESS_KEY?.trim() || '';
-const S3_REGION = process.env.S3_REGION?.trim() || 'auto';
-const S3_ENDPOINT = process.env.S3_ENDPOINT?.trim() || undefined;
-const S3_KEY_PREFIX = (process.env.S3_KEY_PREFIX?.trim() || 'vault').replace(/^\/+|\/+$/g, '');
+export class StorageConnectionError extends Error {
+  readonly status = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageConnectionError';
+  }
+}
 
-export const isS3Configured = Boolean(S3_BUCKET && S3_ACCESS_KEY_ID && S3_SECRET_ACCESS_KEY);
-export const storageDriver: 's3' | 'local' = isS3Configured ? 's3' : 'local';
+function getBlobToken(): string {
+  return process.env.BLOB_READ_WRITE_TOKEN?.trim() || '';
+}
 
-const s3Client = isS3Configured
-  ? new S3Client({
-      region: S3_REGION,
-      ...(S3_ENDPOINT ? { endpoint: S3_ENDPOINT } : {}),
-      forcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true',
-      credentials: {
-        accessKeyId: S3_ACCESS_KEY_ID,
-        secretAccessKey: S3_SECRET_ACCESS_KEY,
-      },
-    })
-  : null;
+export const isBlobConfigured = Boolean(getBlobToken());
+export const storageDriver: 'vercel-blob' | 'local' = isBlobConfigured ? 'vercel-blob' : 'local';
 
-function toObjectKey(relativePath: string): string {
-  const clean = relativePath.replace(/^\/+/, '');
-  return S3_KEY_PREFIX ? `${S3_KEY_PREFIX}/${clean}` : clean;
+function assertStorageConfigured(): void {
+  if (IS_PRODUCTION && !getBlobToken()) {
+    throw new StorageConnectionError(
+      'Vercel Blob storage is not configured. Set BLOB_READ_WRITE_TOKEN in Vercel Environment Variables.'
+    );
+  }
 }
 
 export async function putEncryptedDocument(
@@ -39,18 +31,27 @@ export async function putEncryptedDocument(
   docId: string,
   encryptedPayload: Buffer
 ): Promise<string> {
-  if (s3Client) {
+  assertStorageConfigured();
+  const token = getBlobToken();
+
+  if (token) {
     const { relativePath } = resolveSafeStoragePath(userId, docId, { ensureLocalDir: false });
-    const key = toObjectKey(relativePath);
-    await s3Client.send(
-      new PutObjectCommand({
-        Bucket: S3_BUCKET,
-        Key: key,
-        Body: encryptedPayload,
-        ContentType: 'application/octet-stream',
-      })
-    );
-    return relativePath;
+    const pathname = `vault/${relativePath}`;
+    try {
+      const result = await put(pathname, encryptedPayload, {
+        access: 'private',
+        contentType: 'application/octet-stream',
+        addRandomSuffix: false,
+        allowOverwrite: true,
+        token,
+      });
+      return result.pathname;
+    } catch (err) {
+      console.error('Vercel Blob put failed:', err instanceof Error ? err.message : err);
+      throw new StorageConnectionError(
+        'Unable to write encrypted document to Vercel Blob storage.'
+      );
+    }
   }
 
   const { relativePath, absolutePath } = resolveSafeStoragePath(userId, docId, {
@@ -61,24 +62,30 @@ export async function putEncryptedDocument(
 }
 
 export async function getEncryptedDocument(storagePath: string): Promise<Buffer | null> {
-  if (s3Client) {
+  assertStorageConfigured();
+  const token = getBlobToken();
+
+  if (token) {
     try {
-      const res = await s3Client.send(
-        new GetObjectCommand({
-          Bucket: S3_BUCKET,
-          Key: toObjectKey(storagePath),
-        })
-      );
-      if (!res.Body) return null;
-      const bytes = await res.Body.transformToByteArray();
-      return Buffer.from(bytes);
-    } catch (err) {
-      const code = (err as { name?: string; $metadata?: { httpStatusCode?: number } })?.name;
-      const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
-      if (code === 'NoSuchKey' || status === 404) {
+      const blobResult = await get(storagePath, {
+        access: 'private',
+        useCache: false,
+        token,
+      });
+      if (!blobResult || blobResult.statusCode !== 200 || !blobResult.stream) {
         return null;
       }
-      throw err;
+      const arrayBuffer = await new Response(blobResult.stream).arrayBuffer();
+      return Buffer.from(arrayBuffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('not found') || msg.includes('404')) {
+        return null;
+      }
+      console.error('Vercel Blob get failed:', msg);
+      throw new StorageConnectionError(
+        'Unable to read encrypted document from Vercel Blob storage.'
+      );
     }
   }
 
@@ -90,13 +97,21 @@ export async function getEncryptedDocument(storagePath: string): Promise<Buffer 
 }
 
 export async function deleteEncryptedDocument(storagePath: string): Promise<void> {
-  if (s3Client) {
-    await s3Client.send(
-      new DeleteObjectCommand({
-        Bucket: S3_BUCKET,
-        Key: toObjectKey(storagePath),
-      })
-    );
+  assertStorageConfigured();
+  const token = getBlobToken();
+
+  if (token) {
+    try {
+      await del(storagePath, { token });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('not found') && !msg.includes('404')) {
+        console.error('Vercel Blob delete failed:', msg);
+        throw new StorageConnectionError(
+          'Unable to delete encrypted document from Vercel Blob storage.'
+        );
+      }
+    }
     return;
   }
 

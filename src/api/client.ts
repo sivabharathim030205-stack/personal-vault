@@ -10,68 +10,24 @@ import type {
   User,
 } from '../types';
 
-const DEFAULT_VERCEL_BACKEND_URL = 'https://personal-vault-1-y1k9.onrender.com';
+export const SESSION_EXPIRED_EVENT = 'ciphervault:session-expired';
 
-function normalizeApiBaseUrl(raw: string | undefined): string {
-  const cleaned = (raw ?? '')
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .replace(/\/+$/, '')
-    .replace(/\/api$/i, '');
+const PUBLIC_AUTH_PATHS = new Set([
+  '/api/auth/status',
+  '/api/auth/setup',
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/session',
+  '/api/auth/me',
+]);
 
-  if (!cleaned) {
-    return '';
-  }
-
-  try {
-    const parsed = new URL(cleaned);
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
-  } catch {
-    return '';
-  }
-}
-
-function resolveApiBaseUrl(): string {
-  const envUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
-  if (envUrl) {
-    return envUrl;
-  }
-
-  if (
-    import.meta.env.PROD &&
-    typeof window !== 'undefined' &&
-    (window.location.hostname === 'personal-vault-five.vercel.app' ||
-      window.location.hostname.endsWith('.vercel.app'))
-  ) {
-    return DEFAULT_VERCEL_BACKEND_URL;
-  }
-
-  return '';
-}
-
-const API_BASE_URL = resolveApiBaseUrl();
-
-export function getApiBaseUrl(): string {
-  return API_BASE_URL;
-}
-
-export function buildApiUrl(path: string): string {
-  const normalized = path.startsWith('/') ? path : `/${path}`;
-  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
-}
-
-let memoryAuthToken: string | null = null;
-
-export function setMemoryToken(token: string | null): void {
-  memoryAuthToken = token;
+function buildApiUrl(path: string): string {
+  return path.startsWith('/') ? path : `/${path}`;
 }
 
 function buildHeaders(initHeaders?: HeadersInit, isFormData = false): Headers {
   const headers = new Headers(initHeaders);
   headers.set('X-Requested-With', 'CipherVault');
-  if (memoryAuthToken) {
-    headers.set('Authorization', `Bearer ${memoryAuthToken}`);
-  }
   if (!isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -91,8 +47,8 @@ async function parseErrorMessage(res: Response): Promise<string> {
     }
   }
 
-  if (res.status === 404 && !API_BASE_URL && import.meta.env.PROD) {
-    return 'API endpoint returned 404. Set VITE_API_BASE_URL in Vercel environment variables to your deployed backend URL and redeploy.';
+  if (res.status === 413) {
+    return 'File upload exceeds the 4.5 MB serverless request payload limit. Upload smaller files or one file at a time.';
   }
 
   return `Request failed (${res.status} ${res.statusText || 'Error'})`.trim();
@@ -101,24 +57,25 @@ async function parseErrorMessage(res: Response): Promise<string> {
 async function performFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const isFormData = init.body instanceof FormData;
   const headers = buildHeaders(init.headers, isFormData);
+  const targetUrl = buildApiUrl(path);
 
   let res: Response;
   try {
-    res = await fetch(buildApiUrl(path), {
+    res = await fetch(targetUrl, {
       ...init,
       headers,
-      credentials: 'include',
+      credentials: 'same-origin',
     });
   } catch {
-    throw new Error(
-      API_BASE_URL
-        ? 'Unable to reach the CipherVault API server. Verify the backend service is running and CORS allows this domain.'
-        : 'Network error while connecting to the API server.'
-    );
+    throw new Error('Unable to reach CipherVault API. Please check your connection and try again.');
   }
 
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res));
+    const message = await parseErrorMessage(res);
+    if (res.status === 401 && !PUBLIC_AUTH_PATHS.has(path) && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT, { detail: { message } }));
+    }
+    throw new Error(message);
   }
 
   return res;
@@ -129,50 +86,61 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
-    throw new Error(
-      'Received an unexpected non-JSON response from the server. Check that VITE_API_BASE_URL points to your Express backend.'
-    );
+    throw new Error('Received an unexpected non-JSON response from the server.');
   }
 
   return (await res.json()) as T;
 }
 
-export async function getCurrentUser(): Promise<User | null> {
+export async function getAuthStatus(): Promise<{ initialized: boolean; requiresSetup: boolean }> {
+  return apiRequest<{ initialized: boolean; requiresSetup: boolean }>('/api/auth/status');
+}
+
+export async function getSession(): Promise<{ user: User; inactivityTimeoutMs: number } | null> {
   try {
-    const res = await apiRequest<{ user: User }>('/api/auth/me');
-    return res.user;
+    const res = await apiRequest<{ authenticated: boolean; user: User; inactivityTimeoutMs: number }>(
+      '/api/auth/session'
+    );
+    if (!res.authenticated || !res.user) {
+      return null;
+    }
+    return {
+      user: res.user,
+      inactivityTimeoutMs: res.inactivityTimeoutMs ?? 15 * 60 * 1000,
+    };
   } catch {
     return null;
   }
 }
 
-export async function loginAccount(email: string, password: string): Promise<User> {
-  const res = await apiRequest<{ user: User; token: string }>('/api/auth/login', {
+export async function setupVaultPassword(
+  password: string,
+  confirmPassword: string
+): Promise<{ ok: boolean; message: string }> {
+  return apiRequest<{ ok: boolean; message: string }>('/api/auth/setup', {
     method: 'POST',
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ password, confirmPassword }),
   });
-  setMemoryToken(res.token);
-  return res.user;
 }
 
-export async function registerAccount(
-  fullName: string,
-  email: string,
+export async function loginAccount(
   password: string
-): Promise<User> {
-  const res = await apiRequest<{ user: User; token: string }>('/api/auth/register', {
+): Promise<{ user: User; inactivityTimeoutMs: number }> {
+  const res = await apiRequest<{ user: User; inactivityTimeoutMs?: number }>('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ fullName, email, password }),
+    body: JSON.stringify({ password }),
   });
-  setMemoryToken(res.token);
-  return res.user;
+  return {
+    user: res.user,
+    inactivityTimeoutMs: res.inactivityTimeoutMs ?? 15 * 60 * 1000,
+  };
 }
 
 export async function logoutAccount(): Promise<void> {
   try {
     await apiRequest('/api/auth/logout', { method: 'POST' });
-  } finally {
-    setMemoryToken(null);
+  } catch {
+    // ignore network errors when locking locally
   }
 }
 

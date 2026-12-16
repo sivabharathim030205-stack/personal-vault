@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
 import dotenv from 'dotenv';
 import { Pool } from 'pg';
-import { putEncryptedDocument, isS3Configured } from '../server/storage.ts';
+import { isBlobConfigured, putEncryptedDocument } from '../server/storage.ts';
 
 dotenv.config();
 
@@ -18,6 +18,8 @@ async function main() {
     throw new Error(`No SQLite database found at ${sqlitePath}`);
   }
 
+  const require = createRequire(import.meta.url);
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
   const sqlite = new DatabaseSync(sqlitePath);
   const pg = new Pool({
     connectionString: databaseUrl,
@@ -25,7 +27,6 @@ async function main() {
   });
 
   try {
-    // Ensure schema exists in PostgreSQL
     const { initDatabase } = await import('../server/db.ts');
     await initDatabase();
 
@@ -60,15 +61,16 @@ async function main() {
 
     const documents = sqlite.prepare('SELECT * FROM documents').all() as Array<Record<string, unknown>>;
     const storageRoot = path.resolve(process.cwd(), 'vault_storage');
-    let uploadedS3Count = 0;
+    let uploadedBlobCount = 0;
 
     for (const d of documents) {
-      if (isS3Configured) {
-        const localFile = path.resolve(storageRoot, String(d.storage_path));
+      let nextStoragePath = String(d.storage_path);
+      if (isBlobConfigured) {
+        const localFile = path.resolve(storageRoot, nextStoragePath);
         if (localFile.startsWith(storageRoot + path.sep) && fs.existsSync(localFile)) {
           const encryptedBytes = fs.readFileSync(localFile);
-          await putEncryptedDocument(String(d.user_id), String(d.id), encryptedBytes);
-          uploadedS3Count++;
+          nextStoragePath = await putEncryptedDocument(String(d.user_id), String(d.id), encryptedBytes);
+          uploadedBlobCount++;
         }
       }
 
@@ -86,7 +88,7 @@ async function main() {
           d.extension,
           Number(d.size_bytes),
           d.sha256,
-          d.storage_path,
+          nextStoragePath,
           d.created_at,
           d.updated_at,
         ]
@@ -114,7 +116,7 @@ async function main() {
     }
 
     console.log(
-      `Migration complete: ${users.length} users, ${folders.length} folders, ${documents.length} documents (${uploadedS3Count} encrypted objects synced to S3), ${ocrs.length} OCR records.`
+      `Migration complete: ${users.length} users, ${folders.length} folders, ${documents.length} documents (${uploadedBlobCount} encrypted blobs synced to Vercel Blob), ${ocrs.length} OCR records.`
     );
   } finally {
     await pg.end();

@@ -307,8 +307,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
     setPasswordError(null);
     setPasswordSuccess(null);
 
-    if (newPassword.length < 8) {
-      setPasswordError('New password must be at least 8 characters.');
+    const hasComplexity =
+      newPassword.length >= 8 &&
+      newPassword.length <= 128 &&
+      /[a-z]/.test(newPassword) &&
+      /[A-Z]/.test(newPassword) &&
+      /[\d\W_]/.test(newPassword);
+    if (!hasComplexity) {
+      setPasswordError(
+        'New password must be 8–128 characters and include uppercase, lowercase, and a number or symbol.'
+      );
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -470,10 +478,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <button
           type="button"
           onClick={onLogout}
+          aria-label="Lock vault and log out"
           className="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
         >
           <LogOut className="h-4 w-4 shrink-0" />
-          <span>Sign Out</span>
+          <span>Lock Vault / Logout</span>
         </button>
       </div>
     </div>
@@ -801,6 +810,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <Plus className="h-4 w-4" />
                 <span className="hidden sm:inline">Upload Document</span>
                 <span className="sm:hidden">Upload</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onLogout}
+                aria-label="Lock vault"
+                title="Lock Vault"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/30 transition-colors cursor-pointer shrink-0"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Lock Vault</span>
               </button>
 
               <button
@@ -1316,9 +1336,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
                       {user.fullName}
                     </h2>
-                    <p className="text-sm text-slate-500 dark:text-slate-400">{user.email}</p>
+                    <p className="text-sm text-slate-500 dark:text-slate-400">
+                      Private Single-User Vault
+                    </p>
                     <p className="mt-1 text-xs text-slate-400 dark:text-slate-500 tabular-nums">
-                      Member since {formatDate(user.createdAt)} · {stats.totalDocuments} documents
+                      Vault initialized {formatDate(user.createdAt)} · {stats.totalDocuments} documents
                     </p>
                   </div>
                 </div>
